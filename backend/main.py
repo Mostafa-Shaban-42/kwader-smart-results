@@ -1,6 +1,7 @@
 """FastAPI entrypoint. Routing + auth + orchestration only."""
 import json
 import re
+import time
 from fastapi import (
     Depends,
     FastAPI,
@@ -51,7 +52,7 @@ from backend.utils.response_utils import (
 )
 
 # -----------------------------------------------------------------------------
-# Application setup
+# Application setup & High-Traffic In-Memory Cache
 # -----------------------------------------------------------------------------
 app = FastAPI(title=settings.PROJECT_NAME)
 
@@ -75,6 +76,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Cache structure: { academic_year: { "expires_at": float, "pub_id": str, "by_id": dict, "all_results": list, "stats": dict } }
+_LOOKUP_CACHE: dict[str, dict] = {}
+_CACHE_TTL_SECONDS = 300  # 5 minutes
+
+
+def clear_lookup_cache(academic_year: str | None = None):
+    if academic_year:
+        _LOOKUP_CACHE.pop(academic_year, None)
+    else:
+        _LOOKUP_CACHE.clear()
 
 
 # -----------------------------------------------------------------------------
@@ -298,6 +310,8 @@ async def quick_publish(
         else pub_res
     )
 
+    clear_lookup_cache(academic_year or None)
+
     return success(
         {
             "published": True,
@@ -325,13 +339,15 @@ def publish_batch(batch_id: str, admin=Depends(require_admin)):
             "NOT_CALCULATED",
             "Dear Sir/Madam, please kindly calculate the results first, then publish. Thank you.",
         )
+    target_year = data.get("academic_year") if data.get("academic_year") != "mixed" else None
     pub_ids = publication.publish_atomic(
         db,
         batch_id,
         data["records"],
-        target_year=data.get("academic_year") if data.get("academic_year") != "mixed" else None,
+        target_year=target_year,
     )
     db.collection("import_batches").document(batch_id).update({"status": "published", "publication_ids": pub_ids})
+    clear_lookup_cache(target_year)
     return success({"publication_ids": pub_ids})
 
 
@@ -355,6 +371,7 @@ def list_all_publications(admin=Depends(require_admin)):
 def delete_publication_item(publication_id: str, admin=Depends(require_admin)):
     db = get_db()
     res = publication.admin_delete_publication(db, publication_id)
+    clear_lookup_cache()
     return success(res, message="Publication deleted successfully.")
 
 
@@ -377,34 +394,62 @@ def update_student_result_score(result_id: str, payload: dict, admin=Depends(req
         update_data["total_obtained"] = total_obtained
 
     result_ref.update(update_data)
+    clear_lookup_cache(doc.to_dict().get("academic_year"))
     return success({"result_id": result_id}, message="Student result updated successfully.")
 
 
 # -----------------------------------------------------------------------------
-# Student result lookup
+# Student result lookup (Cached for High-Traffic Concurrency)
 # -----------------------------------------------------------------------------
+def _get_year_lookup_bundle(academic_year: str) -> dict | None:
+    now = time.time()
+    cached = _LOOKUP_CACHE.get(academic_year)
+    if cached and cached["expires_at"] > now:
+        return cached
+
+    db = get_db()
+    pub = publication.get_active_publication(db, academic_year)
+    if not pub:
+        return None
+
+    docs = (
+        db.collection("results")
+        .where("academic_year", "==", academic_year)
+        .where("publication_id", "==", pub["id"])
+        .stream()
+    )
+    all_results = [d.to_dict() for d in docs]
+    by_id: dict[str, list[dict]] = {}
+    for rec in all_results:
+        nid = normalize_id(rec.get("student_id"))
+        by_id.setdefault(nid, []).append(rec)
+
+    stats = statistics.year_statistics(all_results)
+    bundle = {
+        "expires_at": now + _CACHE_TTL_SECONDS,
+        "pub_id": pub["id"],
+        "by_id": by_id,
+        "all_results": all_results,
+        "stats": stats,
+    }
+    _LOOKUP_CACHE[academic_year] = bundle
+    return bundle
+
+
 @app.post(f"{settings.API_V1_PREFIX}/results/lookup")
 def lookup(req: LookupReq, request: Request):
     ip = request.client.host if request.client else "unknown"
     check_lookup_rate_limit(ip)
     if req.academic_year not in YEARS_CONFIG:
         return success(None, GENERIC_NOT_FOUND)
-    db = get_db()
-    pub = publication.get_active_publication(db, req.academic_year)
-    if not pub:
+
+    bundle = _get_year_lookup_bundle(req.academic_year)
+    if not bundle:
         return success(None, GENERIC_NOT_FOUND)
 
     search_id = normalize_id(req.student_id)
     search_name = normalize_name(req.student_name)
-
-    docs = (
-        db.collection("results")
-        .where("academic_year", "==", req.academic_year)
-        .where("publication_id", "==", pub["id"])
-        .stream()
-    )
-    all_results = [d.to_dict() for d in docs]
-    candidates = [data for data in all_results if normalize_id(data.get("student_id")) == search_id]
+    candidates = bundle["by_id"].get(search_id, [])
 
     if not candidates:
         return success(None, GENERIC_NOT_FOUND)
@@ -424,7 +469,8 @@ def lookup(req: LookupReq, request: Request):
             break
     data = chosen
 
-    stats = statistics.year_statistics(all_results)
+    all_results = bundle["all_results"]
+    stats = bundle["stats"]
     real_rank = data.get("rank") or data.get("student_rank") or 0
     total_students = data.get("total_students") or len(all_results)
     motivation = motivation_for_student(real_rank, total_students, data["percentage"])
@@ -448,6 +494,7 @@ def lookup(req: LookupReq, request: Request):
             "percentage": round(float(data["percentage"]), 1),
             "grade": data["grade"],
             "grade_ar": data.get("grade_ar", ""),
+            "passed": data.get("passed", float(data.get("percentage", 0)) >= 50 and data.get("grade") != "Fail"),
             "rank": real_rank,
             "class_rank": data.get("class_rank"),
             "total_students": total_students,
