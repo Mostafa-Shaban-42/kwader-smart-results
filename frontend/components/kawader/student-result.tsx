@@ -1,11 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { Award, BookOpen, Crown, Printer, Star, UserRound } from 'lucide-react';
+import { Award, BookOpen, Crown, Layers, Printer, Star, UserRound } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { asRecord, Crest, isRecord, readArray, readBoolean, readNumber, readString, responseData, SiteHeader, PageFrame } from './shared';
 import type { JsonRecord } from './shared';
+
+type SubjectSection = {
+  group: string | null;
+  items: JsonRecord[];
+};
 
 export default function StudentResultPage() {
   const [result, setResult] = useState<JsonRecord | null>(null);
@@ -48,6 +53,7 @@ function Transcript({ result }: { result: JsonRecord }) {
         const obtained = readNumber(d, 'obtained', readNumber(d, 'obtained_marks', 0));
         const maximum = readNumber(d, 'maximum', readNumber(d, 'max_marks', 100));
         const rawStatus = readString(d, 'status', '');
+        const groupName = readString(d, 'group', '');
         const isSubPassed = !isAbsent && (rawStatus.toLowerCase() === 'passed' || (rawStatus === '' && obtained >= maximum * 0.5));
         const displayStatus = isAbsent
           ? 'Absent / غائب'
@@ -56,6 +62,7 @@ function Transcript({ result }: { result: JsonRecord }) {
             : 'Failed / راسب';
         return {
           subject: subjectName,
+          group: groupName || undefined,
           maximum,
           obtained: isAbsent ? 'غ' : obtained,
           status: displayStatus,
@@ -66,6 +73,28 @@ function Transcript({ result }: { result: JsonRecord }) {
     return readArray(result, 'subjects').map((item: unknown) => asRecord(item));
   }, [result]);
 
+  const subjectSections = useMemo<SubjectSection[]>(() => {
+    const sections: SubjectSection[] = [];
+    const groupIndexMap = new Map<string, number>();
+
+    subjects.forEach((subj) => {
+      const grp = readString(subj, 'group', '').trim();
+      if (grp) {
+        const existingIdx = groupIndexMap.get(grp);
+        if (existingIdx !== undefined) {
+          sections[existingIdx].items.push(subj);
+        } else {
+          groupIndexMap.set(grp, sections.length);
+          sections.push({ group: grp, items: [subj] });
+        }
+      } else {
+        sections.push({ group: null, items: [subj] });
+      }
+    });
+
+    return sections;
+  }, [subjects]);
+
   const badge = asRecord(result.visual_badge);
   const motivation = asRecord(result.motivation);
   const advisor = asRecord(result.ai_advisor);
@@ -74,20 +103,84 @@ function Transcript({ result }: { result: JsonRecord }) {
   const percentage = firstNumber(result, ['percentage', 'total_percentage']);
 
   const gradeText = readString(result, 'grade', '');
-  const gradeArText = readString(result, 'grade_ar', '');
   const isAbsentOverall = readBoolean(result, 'is_absent') || gradeText.toLowerCase() === 'absent';
-  const anySubjectFailed = subjects.some((s) => /fail|راسب/i.test(readString(s, 'status')));
-  const passed = typeof result.passed === 'boolean'
-    ? result.passed
-    : (!isAbsentOverall && !anySubjectFailed && gradeText.toLowerCase() !== 'fail' && percentage >= 50);
+  const passed = !isAbsentOverall && percentage >= 50;
+
+  const computedGradeAr =
+    percentage >= 90 ? 'ممتاز' :
+    percentage >= 80 ? 'جيد جداً' :
+    percentage >= 65 ? 'جيد' :
+    percentage >= 50 ? 'مقبول' : 'راسب';
+  const rawGradeAr = readString(result, 'grade_ar', '');
+  const gradeArText = passed
+    ? (!rawGradeAr || rawGradeAr.includes('راسب') ? computedGradeAr : rawGradeAr)
+    : rawGradeAr;
 
   const studentName = readString(result, 'student_name', 'Student');
   const rank = readString(result, 'rank', '—');
   const statusLabel = isAbsentOverall
     ? 'Absent / غائب'
     : passed
-      ? `✓ Passed / ناجح${gradeArText ? ` (${gradeArText})` : ''}`
+      ? 'Passed / ناجح' + (gradeArText ? ' (' + gradeArText + ')' : '')
       : 'Failed / راسب';
+
+  const renderedRows: React.ReactNode[] = [];
+  let runningRowNumber = 0;
+
+  subjectSections.forEach((section, secIdx) => {
+    if (section.group) {
+      const groupMax = section.items.reduce(
+        (sum, item) => sum + readNumber(item, 'max_marks', readNumber(item, 'maximum', 0)),
+        0
+      );
+      const groupObt = section.items.reduce((sum, item) => {
+        const rawObt = readString(item, 'obtained_marks', readString(item, 'obtained', '0'));
+        const num = Number(rawObt);
+        return sum + (Number.isFinite(num) ? num : 0);
+      }, 0);
+
+      renderedRows.push(
+        <tr key={'group-' + secIdx} className="border-b border-[#DCCFDF] bg-[#F5F0FA]">
+          <td colSpan={2} className="px-3 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#4B267D]">
+              <Layers size={14} className="text-[#C6A15B]" />
+              <span>{section.group}</span>
+              <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#6E568A]">
+                {section.items.length} branches
+              </span>
+            </div>
+          </td>
+          <td className="px-2 py-2.5 text-xs font-bold tabular-nums text-[#4B267D]">{groupMax}</td>
+          <td className="px-2 py-2.5 text-xs font-bold tabular-nums text-[#4B267D]">{groupObt}</td>
+          <td className="px-2 py-2.5 text-[11px] font-semibold text-[#756A80]">Group summary</td>
+        </tr>
+      );
+
+      section.items.forEach((subject, itemIdx) => {
+        const currentIdx = runningRowNumber++;
+        renderedRows.push(
+          <SubjectRow
+            key={'group-' + secIdx + '-item-' + itemIdx}
+            subject={subject}
+            index={currentIdx}
+            nested
+          />
+        );
+      });
+    } else {
+      section.items.forEach((subject, itemIdx) => {
+        const currentIdx = runningRowNumber++;
+        renderedRows.push(
+          <SubjectRow
+            key={'indep-' + secIdx + '-item-' + itemIdx}
+            subject={subject}
+            index={currentIdx}
+            nested={false}
+          />
+        );
+      });
+    }
+  });
 
   return (
     <PageFrame header={<SiteHeader portal="student" />} className="print:bg-white">
@@ -163,8 +256,8 @@ function Transcript({ result }: { result: JsonRecord }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {subjects.length ? (
-                    subjects.map((subject, index) => <SubjectRow key={index} subject={subject} index={index} />)
+                  {renderedRows.length ? (
+                    renderedRows
                   ) : (
                     <tr>
                       <td colSpan={5} className="py-10 text-center text-sm text-[#978B9C]">
@@ -221,14 +314,22 @@ function ResultNav({ active }: { active: string }) {
 function Meta({ label, value }: { label: string; value: string }) {
   return <div><div className="text-[9px] font-bold uppercase tracking-[0.18em] text-[#A095A4]">{label}</div><div className="mt-1 text-sm font-semibold text-[#4B267D]">{value}</div></div>;
 }
-function SubjectRow({ subject, index }: { subject: JsonRecord; index: number }) {
+function SubjectRow({ subject, index, nested = false }: { subject: JsonRecord; index: number; nested?: boolean }) {
   const grade = readString(subject, 'grade', readString(subject, 'status', '—'));
   const good = /excellent|very good|passed|ناجح/i.test(grade);
   const failed = /fail|راسب|absent|غائب/i.test(grade);
   return (
-    <motion.tr initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: index * 0.06 }} className="border-b border-[#EEE9F0] text-sm text-[#584D64] even:bg-[#FCFBFD]">
+    <tr
+      className={
+        'border-b border-[#EEE9F0] text-sm text-[#584D64] ' +
+        (nested ? 'bg-[#FCFBFD]' : 'even:bg-[#FCFBFD]')
+      }
+    >
       <td className="py-4 pl-3 text-[#9B8A9F]">{index + 1}</td>
-      <td className="py-4 font-semibold text-[#30174D]">{readString(subject, 'subject', readString(subject, 'name', 'Subject'))}</td>
+      <td className={'py-4 font-semibold text-[#30174D] ' + (nested ? 'pl-6' : '')}>
+        {nested && <span className="mr-2 inline-block h-1.5 w-1.5 rounded-full bg-[#C6A15B] align-middle" />}
+        {readString(subject, 'subject', readString(subject, 'name', 'Subject'))}
+      </td>
       <td className="py-4 tabular-nums">{readString(subject, 'max_marks', readString(subject, 'maximum', '—'))}</td>
       <td className="py-4 tabular-nums">{readString(subject, 'obtained_marks', readString(subject, 'obtained', '—'))}</td>
       <td className="py-4">
@@ -236,7 +337,7 @@ function SubjectRow({ subject, index }: { subject: JsonRecord; index: number }) 
           {grade}
         </span>
       </td>
-    </motion.tr>
+    </tr>
   );
 }
 function ScoreRing({ percentage, totalObtained, totalMaximum }: { percentage: number; totalObtained: number; totalMaximum: number }) {

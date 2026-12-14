@@ -1,11 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from 'react';
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { BarChart3, Check, ChevronDown, CloudUpload, Download, FileSpreadsheet, Filter, LoaderCircle, LogOut, Sparkles, UploadCloud, X } from 'lucide-react';
+import { BarChart3, Check, ChevronDown, CloudUpload, Download, FileSpreadsheet, Filter, Layers, LoaderCircle, LogOut, Sparkles, UploadCloud, X } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { API_BASE, apiRequest, asRecord, Crest, getYears, isRecord, PageFrame, readArray, readBoolean, readNumber, readString, responseData, SectionKicker, SiteHeader, Toast, type JsonRecord } from './shared';
+
+type SubjectAnalyticsRow = {
+  name: string;
+  group?: string;
+  score: number;
+  passRate: number;
+};
+
+type SubjectHierarchySection = {
+  group: string | null;
+  avgScore?: number;
+  passRate?: number;
+  items: SubjectAnalyticsRow[];
+};
 
 export default function AdminDashboardPage() {
   const router = useRouter();
@@ -98,7 +112,6 @@ export default function AdminDashboardPage() {
       setPublished(true);
       setStep(3);
       setToast('Results published successfully.');
-      // Refresh analytics immediately after publishing
       loadAnalytics(token, academicYear, classFilter, subjectFilter);
     } catch (reason: unknown) {
       setStep(1);
@@ -146,16 +159,83 @@ export default function AdminDashboardPage() {
 
   const gradeData = useMemo(() => toChartData(analytics?.grade_distribution), [analytics]);
 
-  const subjectData = useMemo(
+  const subjectRows = useMemo<SubjectAnalyticsRow[]>(
     () =>
       readArray(subjects, 'list')
         .map((item: unknown) => asRecord(item))
-        .map((item) => ({
-          name: readString(item, 'subject', readString(item, 'name', 'Subject')),
-          score: readNumber(item, 'average_percentage', readNumber(item, 'average', readNumber(item, 'score'))),
-        })),
+        .map((item) => {
+          const grp = readString(item, 'group', '').trim();
+          return {
+            name: readString(item, 'subject', readString(item, 'name', 'Subject')),
+            group: grp || undefined,
+            score: readNumber(item, 'average_percentage', readNumber(item, 'average', readNumber(item, 'score'))),
+            passRate: readNumber(item, 'pass_rate', 0),
+          };
+        }),
     [subjects]
   );
+
+  const subjectData = useMemo<ChartRow[]>(
+    () => subjectRows.map((item) => ({ name: item.name, score: item.score })),
+    [subjectRows]
+  );
+
+  const subjectHierarchy = useMemo<SubjectHierarchySection[]>(() => {
+    const backendHierarchy = readArray(subjects, 'hierarchy');
+    if (backendHierarchy.length > 0) {
+      return backendHierarchy.map((rawSec: unknown) => {
+        const sec = asRecord(rawSec);
+        const secType = readString(sec, 'type', '');
+        const grp = readString(sec, 'group', '').trim();
+        if (secType === 'group' && grp) {
+          const children = readArray(sec, 'children').map((c: unknown) => {
+            const child = asRecord(c);
+            return {
+              name: readString(child, 'subject', readString(child, 'name', 'Subject')),
+              group: grp,
+              score: readNumber(child, 'average_percentage', readNumber(child, 'average', readNumber(child, 'score'))),
+              passRate: readNumber(child, 'pass_rate', 0),
+            };
+          });
+          return {
+            group: grp,
+            avgScore: readNumber(sec, 'average_percentage', 0),
+            passRate: readNumber(sec, 'pass_rate', 0),
+            items: children,
+          };
+        }
+        return {
+          group: null,
+          items: [
+            {
+              name: readString(sec, 'subject', readString(sec, 'name', 'Subject')),
+              score: readNumber(sec, 'average_percentage', readNumber(sec, 'average', readNumber(sec, 'score'))),
+              passRate: readNumber(sec, 'pass_rate', 0),
+            },
+          ],
+        };
+      });
+    }
+
+    const sections: SubjectHierarchySection[] = [];
+    const groupIndexMap = new Map<string, number>();
+
+    subjectRows.forEach((subj) => {
+      if (subj.group) {
+        const existingIdx = groupIndexMap.get(subj.group);
+        if (existingIdx !== undefined) {
+          sections[existingIdx].items.push(subj);
+        } else {
+          groupIndexMap.set(subj.group, sections.length);
+          sections.push({ group: subj.group, items: [subj] });
+        }
+      } else {
+        sections.push({ group: null, items: [subj] });
+      }
+    });
+
+    return sections;
+  }, [subjects, subjectRows]);
 
   const classData = useMemo(
     () =>
@@ -266,6 +346,7 @@ export default function AdminDashboardPage() {
           filters={filters}
           gradeData={gradeData}
           subjectData={subjectData}
+          subjectHierarchy={subjectHierarchy}
           classData={classData}
           historical={historical}
           insights={insights}
@@ -404,6 +485,7 @@ function AnalyticsPanel({
   filters,
   gradeData,
   subjectData,
+  subjectHierarchy,
   classData,
   historical,
   insights,
@@ -420,6 +502,7 @@ function AnalyticsPanel({
   filters: JsonRecord;
   gradeData: ChartRow[];
   subjectData: ChartRow[];
+  subjectHierarchy: SubjectHierarchySection[];
   classData: ChartRow[];
   historical: ChartRow[];
   insights: unknown[];
@@ -525,6 +608,69 @@ function AnalyticsPanel({
           </ResponsiveContainer>
         </ChartCard>
       </div>
+
+      {subjectHierarchy.length > 0 && (
+        <div className="mt-5">
+          <ChartCard title="Subjects hierarchy & breakdown">
+            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {subjectHierarchy.map((section, idx) => {
+                if (section.group) {
+                  return (
+                    <div
+                      key={'admin-grp-' + idx}
+                      className="rounded-xl border border-[#C6A15B]/45 bg-[#FCFBFD] p-4"
+                    >
+                      <div className="mb-3 flex items-center justify-between gap-2 border-b border-[#E7E0E7] pb-2 text-xs font-bold text-[#4B267D]">
+                        <div className="flex items-center gap-2">
+                          <Layers size={14} className="text-[#C6A15B]" />
+                          <span>{section.group}</span>
+                        </div>
+                        {typeof section.avgScore === 'number' && (
+                          <span className="rounded-full bg-[#F0EAF7] px-2 py-0.5 text-[10px] tabular-nums text-[#4B267D]">
+                            Avg: {section.avgScore}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-2">
+                        {section.items.map((item, itemIdx) => (
+                          <div
+                            key={'admin-grp-' + idx + '-sub-' + itemIdx}
+                            className="flex items-center justify-between rounded-lg bg-white px-3 py-2 text-xs shadow-[0_1px_4px_rgba(48,23,77,0.04)]"
+                          >
+                            <span className="font-semibold text-[#30174D]">{item.name}</span>
+                            <div className="flex items-center gap-3 tabular-nums">
+                              <span className="text-[#756A80]">Avg: {item.score}%</span>
+                              <span className="rounded-full bg-[#F0EAF7] px-2 py-0.5 text-[10px] font-bold text-[#4B267D]">
+                                Pass: {item.passRate}%
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
+
+                const single = section.items[0];
+                return (
+                  <div
+                    key={'admin-indep-' + idx}
+                    className="flex items-center justify-between rounded-xl border border-[#DED4E3] bg-white px-4 py-3 text-xs"
+                  >
+                    <span className="font-bold text-[#30174D]">{single.name}</span>
+                    <div className="flex items-center gap-3 tabular-nums">
+                      <span className="text-[#756A80]">Avg: {single.score}%</span>
+                      <span className="rounded-full bg-[#F0EAF7] px-2.5 py-0.5 text-[10px] font-bold text-[#4B267D]">
+                        Pass: {single.passRate}%
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </ChartCard>
+        </div>
+      )}
 
       <div className="mt-5 grid gap-5 lg:grid-cols-3">
         <ChartCard title="Classes ranking">

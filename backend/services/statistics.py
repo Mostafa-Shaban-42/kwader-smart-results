@@ -50,7 +50,7 @@ def calculate_result(record: dict) -> dict:
 
     is_absent = len(subjects) > 0 and absent_subjects == len(subjects)
     percentage = round((total_obtained / total_maximum) * 100, 2) if (total_maximum > 0 and not is_absent) else 0.0
-    passed = (not is_absent) and (len(failed_subjects) == 0) and (percentage >= 50.0)
+    passed = (not is_absent) and (percentage >= 50.0)
     grade, grade_ar = _get_grade_info(percentage, passed, is_absent)
 
     record["total_obtained"] = round(total_obtained, 2)
@@ -164,7 +164,6 @@ def ai_student_advisor(student_data: dict, all_results: list[dict]) -> dict:
         mx = float(sub_val.get("maximum", 100))
         st_pct = (obt / mx) * 100 if mx > 0 else 0
 
-        # حساب متوسط الدفعة في هذه المادة
         batch_scores = [
             (float(r["subjects"][sub_name]["obtained"]) / mx) * 100
             for r in all_results
@@ -192,6 +191,47 @@ def ai_student_advisor(student_data: dict, all_results: list[dict]) -> dict:
     }
 
 
+def _build_subjects_hierarchy(subjects_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """بناء شجرة هرمية للمواد الأم وتفرعاتها المنبثقة مع إحصائيات المجموعة"""
+    sections: list[dict[str, Any]] = []
+    group_idx_map: dict[str, int] = {}
+
+    for item in subjects_list:
+        grp = (item.get("group") or "").strip()
+        if grp:
+            if grp in group_idx_map:
+                sections[group_idx_map[grp]]["children"].append(item)
+            else:
+                group_idx_map[grp] = len(sections)
+                sections.append({
+                    "type": "group",
+                    "group": grp,
+                    "subject": grp,
+                    "children": [item],
+                })
+        else:
+            sections.append({
+                "type": "standalone",
+                "group": None,
+                "subject": item["subject"],
+                "children": [],
+                **item,
+            })
+
+    for sec in sections:
+        if sec.get("type") == "group":
+            ch = sec["children"]
+            avg_pct = round(stats.mean([c["average_percentage"] for c in ch]), 2) if ch else 0.0
+            pass_rt = round(stats.mean([c["pass_rate"] for c in ch]), 2) if ch else 0.0
+            excelling = sum(int(c.get("excelling_count", 0)) for c in ch)
+            sec["average_percentage"] = avg_pct
+            sec["pass_rate"] = pass_rt
+            sec["excelling_count"] = excelling
+            sec["children_count"] = len(ch)
+
+    return sections
+
+
 def build_full_analytics(
     records: list[dict],
     previous_records: Optional[list[dict]] = None,
@@ -209,8 +249,8 @@ def build_full_analytics(
     dist = grade_distribution(filtered)
     present = [r for r in filtered if not r.get("is_absent", False)]
 
-    # 3. إحصائيات المواد
-    all_subjects = list(present[0].get("subjects", {}).keys()) if present else []
+    sample_subjects_dict = present[0].get("subjects", {}) if present else (records[0].get("subjects", {}) if records else {})
+    all_subjects = list(sample_subjects_dict.keys())
     target_subjects = [filter_subject] if (filter_subject and filter_subject != "all" and filter_subject in all_subjects) else all_subjects
 
     subjects_list = []
@@ -219,9 +259,16 @@ def build_full_analytics(
         sub_raw = []
         sub_passed = 0
         sub_excelling = 0
+        sub_group = None
+        sample_meta = sample_subjects_dict.get(sub)
+        if isinstance(sample_meta, dict):
+            sub_group = sample_meta.get("group")
+
         for r in present:
             s_obj = r.get("subjects", {}).get(sub)
             if isinstance(s_obj, dict) and s_obj.get("status") != "absent":
+                if not sub_group and s_obj.get("group"):
+                    sub_group = s_obj.get("group")
                 obt = float(s_obj.get("obtained", 0))
                 mx = float(s_obj.get("maximum", 100))
                 pm = float(s_obj.get("pass_mark", mx * 0.5))
@@ -234,7 +281,7 @@ def build_full_analytics(
                     sub_excelling += 1
 
         if sub_raw:
-            subjects_list.append({
+            item = {
                 "subject": sub,
                 "average_score": round(stats.mean(sub_raw), 2),
                 "average_percentage": round(stats.mean(sub_pcts), 2),
@@ -242,12 +289,16 @@ def build_full_analytics(
                 "lowest_score": min(sub_raw),
                 "pass_rate": round((sub_passed / len(sub_raw)) * 100, 2),
                 "excelling_count": sub_excelling,
-            })
+            }
+            if sub_group:
+                item["group"] = sub_group
+            subjects_list.append(item)
+
+    hierarchy_list = _build_subjects_hierarchy(subjects_list)
 
     best_sub = max(subjects_list, key=lambda x: x["average_percentage"])["subject"] if subjects_list else None
     weak_sub = min(subjects_list, key=lambda x: x["average_percentage"])["subject"] if subjects_list else None
 
-    # 4. إحصائيات الفصول
     classes_map: dict[str, list[dict]] = {}
     for r in records:
         cls = r.get("class_name") or r.get("classroom") or "عام"
@@ -267,7 +318,6 @@ def build_full_analytics(
     for idx, c in enumerate(classes_list):
         c["rank"] = idx + 1
 
-    # 5. إحصائيات التفوق
     top_10 = [
         {
             "rank": r.get("rank"),
@@ -286,7 +336,6 @@ def build_full_analytics(
         score_freq[sc] = score_freq.get(sc, 0) + 1
     tied_count = sum(v for v in score_freq.values() if v > 1)
 
-    # 6. المقارنة التاريخية (مع النشر السابق لنفس السنة)
     improved_count = 0
     declined_subjects = []
     historical_comparison = None
@@ -328,7 +377,6 @@ def build_full_analytics(
                         "drop": round(p_avg - s_item["average_percentage"], 2),
                     })
 
-    # ميزة AI للإدارة: توليد رؤى وتوصيات تنفيذية تلقائية
     ai_insights = []
     if gen["pass_rate"] >= 90:
         ai_insights.append(f"مؤشر ممتاز: نسبة النجاح العامة مرتفعة جداً ({gen['pass_rate']}%) مما يعكس استقرار العملية التعليمية.")
@@ -357,6 +405,7 @@ def build_full_analytics(
         "grade_distribution": dist,
         "subjects": {
             "list": subjects_list,
+            "hierarchy": hierarchy_list,
             "best_subject": best_sub,
             "needs_improvement_subject": weak_sub,
             "declined_subjects": declined_subjects,
