@@ -12,18 +12,39 @@ type SubjectSection = {
   items: JsonRecord[];
 };
 
+function safeParseStoredResult(): JsonRecord | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem('kawader_result');
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    const data = responseData(parsed as JsonRecord);
+    return isRecord(data) && Object.keys(data).length > 0 ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function StudentResultPage() {
   const [result, setResult] = useState<JsonRecord | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+
   useEffect(() => {
-    const raw = window.sessionStorage.getItem('kawader_result');
-    if (raw) {
-      try {
-        setResult(responseData(JSON.parse(raw) as JsonRecord));
-      } catch {
-        setResult(null);
-      }
-    }
+    setResult(safeParseStoredResult());
+    setHydrated(true);
   }, []);
+
+  if (!hydrated) {
+    return (
+      <PageFrame header={<SiteHeader portal="student" />}>
+        <div className="relative z-10 mx-auto flex min-h-[calc(100vh-76px)] max-w-xl flex-col items-center justify-center px-6 text-center">
+          <div className="rounded-full bg-[#F0EAF7] p-4 text-[#4B267D]"><Award size={28} /></div>
+          <h1 className="mt-5 font-serif text-3xl text-[#30174D]">Loading transcript…</h1>
+        </div>
+      </PageFrame>
+    );
+  }
 
   if (!result) {
     return (
@@ -37,40 +58,45 @@ export default function StudentResultPage() {
       </PageFrame>
     );
   }
+
   return <Transcript result={result} />;
 }
 
 function Transcript({ result }: { result: JsonRecord }) {
   const subjects = useMemo(() => {
-    const rawSubjects = result.subjects;
-    if (Array.isArray(rawSubjects)) {
-      return rawSubjects.map((item: unknown) => asRecord(item));
+    try {
+      const rawSubjects = result.subjects;
+      if (Array.isArray(rawSubjects)) {
+        return rawSubjects.map((item: unknown) => asRecord(item));
+      }
+      if (isRecord(rawSubjects)) {
+        return Object.entries(rawSubjects).map(([subjectName, details]) => {
+          const d = asRecord(details);
+          const isAbsent = readBoolean(d, 'absent') || readString(d, 'status').toLowerCase() === 'absent';
+          const obtained = readNumber(d, 'obtained', readNumber(d, 'obtained_marks', 0));
+          const maximum = readNumber(d, 'maximum', readNumber(d, 'max_marks', 100));
+          const rawStatus = readString(d, 'status', '');
+          const groupName = readString(d, 'group', '');
+          const isSubPassed = !isAbsent && (rawStatus.toLowerCase() === 'passed' || (rawStatus === '' && obtained >= maximum * 0.5));
+          const displayStatus = isAbsent
+            ? 'Absent / غائب'
+            : isSubPassed
+              ? 'Passed / ناجح'
+              : 'Failed / راسب';
+          return {
+            subject: subjectName,
+            group: groupName || undefined,
+            maximum,
+            obtained: isAbsent ? 'غ' : obtained,
+            status: displayStatus,
+            grade: displayStatus,
+          };
+        });
+      }
+      return readArray(result, 'subjects').map((item: unknown) => asRecord(item));
+    } catch {
+      return [];
     }
-    if (isRecord(rawSubjects)) {
-      return Object.entries(rawSubjects).map(([subjectName, details]) => {
-        const d = asRecord(details);
-        const isAbsent = readBoolean(d, 'absent') || readString(d, 'status').toLowerCase() === 'absent';
-        const obtained = readNumber(d, 'obtained', readNumber(d, 'obtained_marks', 0));
-        const maximum = readNumber(d, 'maximum', readNumber(d, 'max_marks', 100));
-        const rawStatus = readString(d, 'status', '');
-        const groupName = readString(d, 'group', '');
-        const isSubPassed = !isAbsent && (rawStatus.toLowerCase() === 'passed' || (rawStatus === '' && obtained >= maximum * 0.5));
-        const displayStatus = isAbsent
-          ? 'Absent / غائب'
-          : isSubPassed
-            ? 'Passed / ناجح'
-            : 'Failed / راسب';
-        return {
-          subject: subjectName,
-          group: groupName || undefined,
-          maximum,
-          obtained: isAbsent ? 'غ' : obtained,
-          status: displayStatus,
-          grade: displayStatus,
-        };
-      });
-    }
-    return readArray(result, 'subjects').map((item: unknown) => asRecord(item));
   }, [result]);
 
   const subjectSections = useMemo<SubjectSection[]>(() => {
@@ -140,7 +166,7 @@ function Transcript({ result }: { result: JsonRecord }) {
       }, 0);
 
       renderedRows.push(
-        <tr key={'group-' + secIdx} className="border-b border-[#DCCFDF] bg-[#F5F0FA]">
+        <tr key={`group-${secIdx}-${section.group}`} className="border-b border-[#DCCFDF] bg-[#F5F0FA]">
           <td colSpan={2} className="px-3 py-2.5">
             <div className="flex items-center gap-2 text-xs font-bold text-[#4B267D]">
               <Layers size={14} className="text-[#C6A15B]" />
@@ -157,10 +183,12 @@ function Transcript({ result }: { result: JsonRecord }) {
       );
 
       section.items.forEach((subject, itemIdx) => {
-        const currentIdx = runningRowNumber++;
+        const currentIdx = runningRowNumber;
+        runningRowNumber += 1;
+        const subName = readString(subject, 'subject', readString(subject, 'name', 'Subject'));
         renderedRows.push(
           <SubjectRow
-            key={'group-' + secIdx + '-item-' + itemIdx}
+            key={`group-${secIdx}-${subName}-${itemIdx}`}
             subject={subject}
             index={currentIdx}
             nested
@@ -169,10 +197,12 @@ function Transcript({ result }: { result: JsonRecord }) {
       });
     } else {
       section.items.forEach((subject, itemIdx) => {
-        const currentIdx = runningRowNumber++;
+        const currentIdx = runningRowNumber;
+        runningRowNumber += 1;
+        const subName = readString(subject, 'subject', readString(subject, 'name', 'Subject'));
         renderedRows.push(
           <SubjectRow
-            key={'indep-' + secIdx + '-item-' + itemIdx}
+            key={`indep-${secIdx}-${subName}-${itemIdx}`}
             subject={subject}
             index={currentIdx}
             nested={false}
@@ -189,8 +219,8 @@ function Transcript({ result }: { result: JsonRecord }) {
           <div className="sticky top-8 rounded-2xl border border-[#DED4E3] bg-white/65 p-4">
             <div className="mb-6 px-3 text-[9px] font-bold uppercase tracking-[0.25em] text-[#9B8A66]">Student space</div>
             <ResultNav active="Academic Results" />
-            <button onClick={() => document.getElementById('advisor')?.scrollIntoView({ behavior: 'smooth' })} className="result-nav">AI Study Advisor</button>
-            <button onClick={() => window.print()} className="result-nav"><Printer size={15} /> Print Transcript</button>
+            <button type="button" onClick={() => document.getElementById('advisor')?.scrollIntoView({ behavior: 'smooth' })} className="result-nav">AI Study Advisor</button>
+            <button type="button" onClick={() => window.print()} className="result-nav"><Printer size={15} /> Print Transcript</button>
             <Link href="/student" className="result-nav">New Search</Link>
           </div>
         </aside>
@@ -298,7 +328,7 @@ function Transcript({ result }: { result: JsonRecord }) {
           </div>
 
           <div className="flex justify-center border-t border-[#E7E0E7] px-7 py-7 print:hidden">
-            <button onClick={() => window.print()} className="inline-flex items-center rounded-full bg-[#4B267D] px-7 py-3 text-sm font-bold text-white shadow-[0_10px_20px_rgba(75,38,125,0.2)] transition hover:-translate-y-0.5">
+            <button type="button" onClick={() => window.print()} className="inline-flex items-center rounded-full bg-[#4B267D] px-7 py-3 text-sm font-bold text-white shadow-[0_10px_20px_rgba(75,38,125,0.2)] transition hover:-translate-y-0.5">
               <Printer size={16} className="mr-2" /> Download / Print Result
             </button>
           </div>
